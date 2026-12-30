@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-svg`: Pure-Rattle Declarative SVG 2.0 Builder & Zero-JS OHLCV Candlestick Chart Renderer.
+//! `rattle-svg`: Production-Grade Pure-Rattle Declarative SVG 2.0 Builder & Zero-JS Financial Charts.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - XSS-safe XML-escaped `SvgDoc` (`rect`, `circle`, `line`, `polyline`, `text`, `group`)
-//! - Built-in dark-theme `render_candlestick_svg` (OHLCV candlesticks, wicks, volume histogram,
-//!   grid lines, price labels & title) and `render_sparkline_svg`.
+//! - XSS-safe XML-escaped & `NaN`/`Inf`-sanitized `SvgDoc` (`rect`, `rounded_rect`, `circle`, `line`,
+//!   `polyline`, `polygon`, `path`, `linear_gradient_def`, `group`, `text`) + fluent `PathBuilder`
+//! - Institutional dark-theme `render_candlestick_svg` (OHLCV candlesticks, wicks & volume bars),
+//!   cumulative bid/ask `render_depth_chart_svg`, `render_sparkline_svg`, and CI-style `render_badge_svg`.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -29,11 +30,75 @@ pub fn xml_escape(s: &str) -> String {
     out
 }
 
-/// Declarative SVG canvas builder.
+#[inline]
+fn clean_coord(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Fluent SVG `<path d="...">` command builder.
+#[derive(Clone, Debug, Default)]
+pub struct PathBuilder {
+    d: String,
+}
+
+impl PathBuilder {
+    pub fn new() -> PathBuilder {
+        PathBuilder { d: String::new() }
+    }
+
+    fn sep(&mut self) {
+        if !self.d.is_empty() {
+            self.d.push(' ');
+        }
+    }
+
+    pub fn move_to(&mut self, x: f64, y: f64) -> &mut Self {
+        self.sep();
+        self.d.push_str(&format!("M {:.2} {:.2}", clean_coord(x), clean_coord(y)));
+        self
+    }
+
+    pub fn line_to(&mut self, x: f64, y: f64) -> &mut Self {
+        self.sep();
+        self.d.push_str(&format!("L {:.2} {:.2}", clean_coord(x), clean_coord(y)));
+        self
+    }
+
+    pub fn quad_to(&mut self, cx: f64, cy: f64, x: f64, y: f64) -> &mut Self {
+        self.sep();
+        self.d.push_str(&format!(
+            "Q {:.2} {:.2} {:.2} {:.2}",
+            clean_coord(cx), clean_coord(cy), clean_coord(x), clean_coord(y)
+        ));
+        self
+    }
+
+    pub fn cubic_to(&mut self, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) -> &mut Self {
+        self.sep();
+        self.d.push_str(&format!(
+            "C {:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+            clean_coord(c1x), clean_coord(c1y), clean_coord(c2x), clean_coord(c2y), clean_coord(x), clean_coord(y)
+        ));
+        self
+    }
+
+    pub fn close(&mut self) -> &mut Self {
+        self.sep();
+        self.d.push('Z');
+        self
+    }
+
+    pub fn build(&self) -> String {
+        self.d.clone()
+    }
+}
+
+/// Declarative SVG 2.0 canvas builder.
 #[derive(Clone, Debug)]
 pub struct SvgDoc {
     pub width: u32,
     pub height: u32,
+    defs: Vec<String>,
     elements: Vec<String>,
 }
 
@@ -42,17 +107,46 @@ impl SvgDoc {
         SvgDoc {
             width,
             height,
+            defs: Vec::new(),
             elements: Vec::new(),
         }
+    }
+
+    pub fn element_count(&self) -> usize {
+        self.elements.len()
+    }
+
+    pub fn add_linear_gradient(&mut self, id: &str, start_color: &str, end_color: &str, vertical: bool) {
+        let (x2, y2) = if vertical { ("0%", "100%") } else { ("100%", "0%") };
+        self.defs.push(format!(
+            "<linearGradient id=\"{}\" x1=\"0%\" y1=\"0%\" x2=\"{}\" y2=\"{}\"><stop offset=\"0%\" stop-color=\"{}\"/><stop offset=\"100%\" stop-color=\"{}\"/></linearGradient>",
+            xml_escape(id),
+            x2,
+            y2,
+            xml_escape(start_color),
+            xml_escape(end_color)
+        ));
     }
 
     pub fn rect(&mut self, x: f64, y: f64, w: f64, h: f64, fill: &str) {
         self.elements.push(format!(
             "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{}\"/>",
-            x,
-            y,
-            w,
-            h,
+            clean_coord(x),
+            clean_coord(y),
+            clean_coord(w).max(0.0),
+            clean_coord(h).max(0.0),
+            xml_escape(fill)
+        ));
+    }
+
+    pub fn rounded_rect(&mut self, x: f64, y: f64, w: f64, h: f64, rx: f64, fill: &str) {
+        self.elements.push(format!(
+            "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" fill=\"{}\"/>",
+            clean_coord(x),
+            clean_coord(y),
+            clean_coord(w).max(0.0),
+            clean_coord(h).max(0.0),
+            clean_coord(rx).max(0.0),
             xml_escape(fill)
         ));
     }
@@ -60,21 +154,21 @@ impl SvgDoc {
     pub fn line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str, stroke_w: f64) {
         self.elements.push(format!(
             "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"{:.2}\"/>",
-            x1,
-            y1,
-            x2,
-            y2,
+            clean_coord(x1),
+            clean_coord(y1),
+            clean_coord(x2),
+            clean_coord(y2),
             xml_escape(stroke),
-            stroke_w
+            clean_coord(stroke_w).max(0.0)
         ));
     }
 
     pub fn circle(&mut self, cx: f64, cy: f64, r: f64, fill: &str) {
         self.elements.push(format!(
             "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{}\"/>",
-            cx,
-            cy,
-            r,
+            clean_coord(cx),
+            clean_coord(cy),
+            clean_coord(r).max(0.0),
             xml_escape(fill)
         ));
     }
@@ -82,24 +176,46 @@ impl SvgDoc {
     pub fn polyline(&mut self, pts: &[(f64, f64)], stroke: &str, stroke_w: f64) {
         let mut pstr = String::new();
         for (i, &(x, y)) in pts.iter().enumerate() {
-            if i > 0 {
-                pstr.push(' ');
-            }
-            pstr.push_str(&format!("{:.2},{:.2}", x, y));
+            if i > 0 { pstr.push(' '); }
+            pstr.push_str(&format!("{:.2},{:.2}", clean_coord(x), clean_coord(y)));
         }
         self.elements.push(format!(
             "<polyline fill=\"none\" stroke=\"{}\" stroke-width=\"{:.2}\" points=\"{}\"/>",
             xml_escape(stroke),
-            stroke_w,
+            clean_coord(stroke_w).max(0.0),
             pstr
+        ));
+    }
+
+    pub fn polygon(&mut self, pts: &[(f64, f64)], fill: &str, opacity: f64) {
+        let mut pstr = String::new();
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            if i > 0 { pstr.push(' '); }
+            pstr.push_str(&format!("{:.2},{:.2}", clean_coord(x), clean_coord(y)));
+        }
+        self.elements.push(format!(
+            "<polygon fill=\"{}\" fill-opacity=\"{:.2}\" points=\"{}\"/>",
+            xml_escape(fill),
+            clean_coord(opacity).clamp(0.0, 1.0),
+            pstr
+        ));
+    }
+
+    pub fn path(&mut self, d: &str, fill: &str, stroke: &str, stroke_w: f64) {
+        self.elements.push(format!(
+            "<path d=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\"/>",
+            xml_escape(d),
+            xml_escape(fill),
+            xml_escape(stroke),
+            clean_coord(stroke_w).max(0.0)
         ));
     }
 
     pub fn text(&mut self, x: f64, y: f64, content: &str, fill: &str, font_size: u32) {
         self.elements.push(format!(
             "<text x=\"{:.2}\" y=\"{:.2}\" fill=\"{}\" font-family=\"monospace\" font-size=\"{}\">{}</text>",
-            x,
-            y,
+            clean_coord(x),
+            clean_coord(y),
             xml_escape(fill),
             font_size,
             xml_escape(content)
@@ -111,6 +227,15 @@ impl SvgDoc {
             "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">\n",
             self.width, self.height, self.width, self.height
         );
+        if !self.defs.is_empty() {
+            out.push_str("  <defs>\n");
+            for d in &self.defs {
+                out.push_str("    ");
+                out.push_str(d);
+                out.push('\n');
+            }
+            out.push_str("  </defs>\n");
+        }
         for el in &self.elements {
             out.push_str("  ");
             out.push_str(el);
@@ -158,20 +283,13 @@ pub fn render_candlestick_svg(title: &str, bars: &[OhlcvBar], width: u32, height
     let mut max_p = f64::NEG_INFINITY;
     let mut max_v = 0.0f64;
     for b in bars {
-        if b.low < min_p {
-            min_p = b.low;
-        }
-        if b.high > max_p {
-            max_p = b.high;
-        }
-        if b.volume > max_v {
-            max_v = b.volume;
-        }
+        if b.low < min_p { min_p = b.low; }
+        if b.high > max_p { max_p = b.high; }
+        if b.volume > max_v { max_v = b.volume; }
     }
     let span_p = (max_p - min_p).max(1e-9);
     let y_of = |p: f64| pad_t + (1.0 - (p - min_p) / span_p) * price_h;
 
-    // Horizontal grid & price labels
     for step in 0..=4 {
         let frac = (step as f64) / 4.0;
         let p = max_p - frac * span_p;
@@ -202,6 +320,68 @@ pub fn render_candlestick_svg(title: &str, bars: &[OhlcvBar], width: u32, height
     doc.render()
 }
 
+/// Renders a cumulative order-book Bid/Ask Depth Mountain SVG chart (`(price, cumulative_qty)`).
+pub fn render_depth_chart_svg(
+    title: &str,
+    bids: &[(f64, f64)],
+    asks: &[(f64, f64)],
+    width: u32,
+    height: u32,
+) -> String {
+    let w = width.max(240) as f64;
+    let h = height.max(140) as f64;
+    let mut doc = SvgDoc::new(width.max(240), height.max(140));
+    doc.rect(0.0, 0.0, w, h, "#0b0e11");
+    doc.text(14.0, 22.0, title, "#eaecef", 13);
+
+    if bids.is_empty() && asks.is_empty() {
+        doc.text(14.0, h * 0.5, "Empty order book", "#848e9c", 12);
+        return doc.render();
+    }
+
+    let mut min_px = f64::INFINITY;
+    let mut max_px = f64::NEG_INFINITY;
+    let mut max_q = 1e-9f64;
+    for &(p, q) in bids.iter().chain(asks.iter()) {
+        min_px = min_px.min(p);
+        max_px = max_px.max(p);
+        max_q = max_q.max(q);
+    }
+    let span_px = (max_px - min_px).max(1e-9);
+    let pad_l = 16.0;
+    let pad_b = 18.0;
+    let pad_t = 32.0;
+    let plot_w = w - 32.0;
+    let plot_h = h - pad_t - pad_b;
+    let x_of = |p: f64| pad_l + ((p - min_px) / span_px) * plot_w;
+    let y_of = |q: f64| pad_t + (1.0 - (q / max_q).clamp(0.0, 1.0)) * plot_h;
+    let base_y = pad_t + plot_h;
+
+    if !bids.is_empty() {
+        let mut poly: Vec<(f64, f64)> = Vec::with_capacity(bids.len() + 2);
+        poly.push((x_of(bids[0].0), base_y));
+        for &(p, q) in bids {
+            poly.push((x_of(p), y_of(q)));
+        }
+        poly.push((x_of(bids.last().unwrap().0), base_y));
+        doc.polygon(&poly, "#0ecb81", 0.25);
+        let line_pts: Vec<(f64, f64)> = bids.iter().map(|&(p, q)| (x_of(p), y_of(q))).collect();
+        doc.polyline(&line_pts, "#0ecb81", 1.8);
+    }
+    if !asks.is_empty() {
+        let mut poly: Vec<(f64, f64)> = Vec::with_capacity(asks.len() + 2);
+        poly.push((x_of(asks[0].0), base_y));
+        for &(p, q) in asks {
+            poly.push((x_of(p), y_of(q)));
+        }
+        poly.push((x_of(asks.last().unwrap().0), base_y));
+        doc.polygon(&poly, "#f6465d", 0.25);
+        let line_pts: Vec<(f64, f64)> = asks.iter().map(|&(p, q)| (x_of(p), y_of(q))).collect();
+        doc.polyline(&line_pts, "#f6465d", 1.8);
+    }
+    doc.render()
+}
+
 /// Renders a compact polyline SVG sparkline.
 pub fn render_sparkline_svg(values: &[f64], width: u32, height: u32, stroke: &str) -> String {
     let mut doc = SvgDoc::new(width.max(40), height.max(16));
@@ -225,6 +405,19 @@ pub fn render_sparkline_svg(values: &[f64], width: u32, height: u32, stroke: &st
     doc.render()
 }
 
+/// Renders a compact CI / verification status badge SVG (`label | value`).
+pub fn render_badge_svg(label: &str, value: &str, accent_color: &str) -> String {
+    let lw = ((label.chars().count() * 7) + 16).max(32) as u32;
+    let vw = ((value.chars().count() * 7) + 16).max(32) as u32;
+    let total_w = lw + vw;
+    let mut doc = SvgDoc::new(total_w, 20);
+    doc.rounded_rect(0.0, 0.0, lw as f64, 20.0, 3.0, "#334155");
+    doc.rounded_rect(lw as f64, 0.0, vw as f64, 20.0, 3.0, accent_color);
+    doc.text(8.0, 14.0, label, "#f8fafc", 11);
+    doc.text(lw as f64 + 8.0, 14.0, value, "#ffffff", 11);
+    doc.render()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +436,54 @@ mod tests {
 
         let spark = render_sparkline_svg(&[1.0, 3.0, 2.0, 5.0], 120, 32, "#38bdf8");
         assert!(spark.contains("<polyline "));
+    }
+
+    #[test]
+    fn empty_candlestick_and_flat_sparkline_degrade_gracefully() {
+        let empty = render_candlestick_svg("EMPTY", &[], 300, 180);
+        assert!(empty.contains("No settled K-line bars yet"));
+
+        let flat = render_sparkline_svg(&[10.0, 10.0, 10.0], 100, 24, "#00ff00");
+        assert!(!flat.contains("NaN") && !flat.contains("inf"));
+    }
+
+    #[test]
+    fn depth_mountain_chart_renders_bid_and_ask_polygons() {
+        let bids = [(98.0, 500.0), (99.0, 300.0), (99.5, 100.0)];
+        let asks = [(100.5, 120.0), (101.0, 350.0), (102.0, 600.0)];
+        let svg = render_depth_chart_svg("CLAUDE/USDT Depth", &bids, &asks, 500, 240);
+        assert!(svg.contains("<polygon ") && svg.contains("#0ecb81") && svg.contains("#f6465d"));
+    }
+
+    #[test]
+    fn path_builder_gradients_and_circle_primitives() {
+        let mut pb = PathBuilder::new();
+        pb.move_to(0.0, 0.0).line_to(10.0, 20.0).quad_to(15.0, 25.0, 20.0, 20.0).cubic_to(25.0, 10.0, 30.0, 10.0, 40.0, 0.0).close();
+        let d = pb.build();
+        assert!(d.starts_with("M 0.00 0.00 L 10.00 20.00") && d.ends_with("Z"));
+
+        let mut doc = SvgDoc::new(100, 100);
+        doc.add_linear_gradient("g1", "#111", "#999", true);
+        doc.circle(50.0, 50.0, 25.0, "url(#g1)");
+        doc.path(&d, "none", "#fff", 2.0);
+        assert_eq!(doc.element_count(), 2);
+        let s = doc.render();
+        assert!(s.contains("<defs>") && s.contains("linearGradient") && s.contains("<circle ") && s.contains("<path "));
+    }
+
+    #[test]
+    fn badge_svg_escapes_script_injection_payloads() {
+        let badge = render_badge_svg("AnTT <proof>", "\"verified\" & 'ok'", "#16a34a");
+        assert!(badge.contains("AnTT &lt;proof&gt;"));
+        assert!(badge.contains("&quot;verified&quot; &amp; &#39;ok&#39;"));
+        assert!(!badge.contains("<proof>"));
+    }
+
+    #[test]
+    fn nan_and_infinity_coordinates_sanitized_to_zero() {
+        let mut doc = SvgDoc::new(100, 100);
+        doc.rect(f64::NAN, f64::INFINITY, -5.0, f64::NEG_INFINITY, "#000");
+        let s = doc.render();
+        assert!(!s.contains("NaN") && !s.contains("inf"));
     }
 }
